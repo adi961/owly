@@ -153,28 +153,68 @@ pub struct Contacts {
 }
 
 impl Contacts {
-    /// A file of lines `Name: address, address`: email addresses and phone
-    /// numbers with their country code. `#` starts a comment. A missing file
-    /// is nobody.
-    pub fn load(path: &Path) -> Self {
-        let text = fs::read_to_string(path).unwrap_or_default();
-        Contacts::parse(&text)
+    /// The contacts in a folder of vCards (`*.vcf`, also in its folders,
+    /// as vdirsyncer keeps an address book), or one vCard file. A phone
+    /// number without its country code gets `country`'s (49: Germany),
+    /// as Apple's hashes have it. A missing place is nobody.
+    pub fn load(path: &Path, country: &str) -> Self {
+        let mut text = String::new();
+        let mut folders = vec![path.to_path_buf()];
+        while let Some(place) = folders.pop() {
+            match fs::read_dir(&place) {
+                Ok(entries) => folders.extend(entries.flatten().map(|entry| entry.path())),
+                Err(_)
+                    if place
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("vcf")) =>
+                {
+                    text.push_str(&fs::read_to_string(&place).unwrap_or_default());
+                    text.push('\n');
+                }
+                Err(_) => {}
+            }
+        }
+        Contacts::parse(&text, country)
     }
 
-    pub fn parse(text: &str) -> Self {
-        let people = text
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .filter(|(name, _)| !name.trim_start().starts_with('#'))
-            .map(|(name, addresses)| {
-                let hashes = addresses
-                    .split(',')
-                    .filter_map(normalize)
-                    .map(|a| sha256(&a))
-                    .collect();
-                (name.trim().to_owned(), hashes)
-            })
-            .collect();
+    /// vCards (RFC 6350): each card's FN, EMAIL and TEL.
+    pub fn parse(text: &str, country: &str) -> Self {
+        // Folded lines go on with a space or a tab.
+        let unfolded = text
+            .replace("\r\n", "\n")
+            .replace("\n ", "")
+            .replace("\n\t", "");
+        let mut people = Vec::new();
+        let mut card: Option<(String, BTreeSet<String>)> = None;
+        for line in unfolded.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            // "item1.EMAIL;type=INTERNET" is EMAIL.
+            let name = key.split(';').next().unwrap_or_default();
+            let name = name
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            match (name.as_str(), value.trim(), &mut card) {
+                ("BEGIN", v, _) if v.eq_ignore_ascii_case("VCARD") => {
+                    card = Some((String::new(), BTreeSet::new()))
+                }
+                ("END", _, card @ Some(_)) => {
+                    people.extend(card.take().filter(|(_, hashes)| !hashes.is_empty()))
+                }
+                ("FN", v, Some((fn_name, _))) => {
+                    *fn_name = v.replace("\\,", ",").replace("\\;", ";")
+                }
+                ("EMAIL", v, Some((_, hashes))) => hashes.extend(
+                    normalize(v.trim_start_matches("mailto:"), country).map(|a| sha256(&a)),
+                ),
+                ("TEL", v, Some((_, hashes))) => hashes
+                    .extend(normalize(v.trim_start_matches("tel:"), country).map(|a| sha256(&a))),
+                _ => {}
+            }
+        }
         Contacts { people, own: None }
     }
 
@@ -205,32 +245,44 @@ impl Contacts {
             .flatten()
     }
 
-    /// Whether a `/Discover` sender may see us in Contacts Only mode. Weaker
-    /// than [`Contacts::sender`]: no certificate comes with `/Discover`, so a
-    /// replayed record passes; it only keeps us out of strangers' share
-    /// sheets. It fails open: a sender whose record can't be checked sees us,
-    /// and `/Ask` decides (a phone that left out its record would never see
-    /// us otherwise).
+    /// Whether a `/Discover` sender may see us in Contacts Only mode: its
+    /// record is Apple's and a contact's (or the user's own). No certificate
+    /// comes with `/Discover`, so a replayed record passes: it only decides
+    /// who sees the name, and `/Ask` checks the certificate. A sender whose
+    /// record is missing or can't be checked does not see us (omdrop lets
+    /// it, so that a phone that leaves out its record still finds it; here
+    /// nobody unknown is to see this computer).
     pub fn may_discover(&self, apple: &Apple, record: Option<&[u8]>) -> bool {
         match record
             .and_then(|r| apple.verify_record(r))
             .filter(|r| !r.expired)
         {
             Some(record) => self.who(&record).is_some(),
-            None => true,
+            None => false,
         }
     }
 }
 
 /// An address as AirDrop hashes it: an email lowercased, a phone number its
-/// digits only (`+49 170 1234567` is `491701234567`). Anything else is none.
-pub fn normalize(address: &str) -> Option<String> {
+/// digits with the country code (`+49 170 1234567`, `0049 170 1234567` and,
+/// with `country` 49, `0170 1234567` are all `491701234567`). Anything else
+/// is none.
+pub fn normalize(address: &str, country: &str) -> Option<String> {
     let address = address.trim();
     if address.contains('@') {
         return Some(address.to_lowercase());
     }
     let digits: String = address.chars().filter(char::is_ascii_digit).collect();
-    (!digits.is_empty()).then_some(digits)
+    let international = if address.starts_with('+') {
+        digits
+    } else if let Some(rest) = digits.strip_prefix("00") {
+        rest.to_string()
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        format!("{country}{rest}")
+    } else {
+        digits
+    };
+    (!international.is_empty()).then_some(international)
 }
 
 fn sha256(text: &str) -> String {
@@ -356,11 +408,21 @@ mod tests {
     #[test]
     fn addresses_are_normalized_as_airdrop_hashes_them() {
         assert_eq!(
-            normalize(" Maria@Example.com "),
+            normalize(" Maria@Example.com ", "49"),
             Some("maria@example.com".into())
         );
-        assert_eq!(normalize("+49 (170) 123-4567"), Some("491701234567".into()));
-        assert_eq!(normalize("  "), None);
+        for phone in ["+49 (170) 123-4567", "0049 170 1234567", "0170 1234567"] {
+            assert_eq!(
+                normalize(phone, "49"),
+                Some("491701234567".into()),
+                "{phone}"
+            );
+        }
+        assert_eq!(
+            normalize("+1 (234) 567-8901", "49"),
+            Some("12345678901".into())
+        );
+        assert_eq!(normalize("  ", "49"), None);
         assert_eq!(
             sha256("a"),
             "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
@@ -372,7 +434,10 @@ mod tests {
         let contacts = Contacts {
             own: Some("me".into()),
             ..Contacts::parse(
-                "# friends\nMaria: maria@example.com, +49 170 1\nTom: tom@example.com\nno colon here",
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Maria\r\nitem1.EMAIL;type=INTERNET:maria@exam\r\n ple.com\r\n\
+                 TEL;type=CELL:0170 1\r\nEND:VCARD\r\nBEGIN:VCARD\nFN:Tom\nEMAIL:tom@example.com\nEND:VCARD\n\
+                 BEGIN:VCARD\nFN:Nobody\nEND:VCARD\n",
+                "49",
             )
         };
         let record = |account: &str, address: &str| Record {
@@ -381,6 +446,15 @@ mod tests {
             expired: false,
         };
         assert_eq!(contacts.who(&record("x", "491701")), Some("Maria".into()));
+        assert_eq!(
+            contacts.who(&record("x", "maria@example.com")),
+            Some("Maria".into())
+        );
+        assert_eq!(
+            contacts.people.len(),
+            2,
+            "a card without addresses is nobody"
+        );
         assert_eq!(
             contacts.who(&record("x", "tom@example.com")),
             Some("Tom".into())
@@ -522,7 +596,7 @@ mod tests {
             dict.insert("altDsID".into(), account.into());
             let hashes: Vec<plist::Value> = addresses
                 .iter()
-                .map(|a| plist::Value::String(sha256(&normalize(a).unwrap())))
+                .map(|a| plist::Value::String(sha256(&normalize(a, "49").unwrap())))
                 .collect();
             dict.insert("ValidatedEmailHashes".into(), plist::Value::Array(hashes));
             dict.insert(
@@ -565,7 +639,10 @@ mod tests {
     fn a_sender_is_a_contact_only_with_a_signed_record_bound_to_its_certificate() {
         let fake = FakeApple::new();
         let apple = fake.apple();
-        let contacts = Contacts::parse("Maria: maria@example.com");
+        let contacts = Contacts::parse(
+            "BEGIN:VCARD\nFN:Maria\nEMAIL:maria@example.com\nEND:VCARD\n",
+            "49",
+        );
         let signer = "AppleIDValidationRecordSigning05";
         let record = fake.record("acct-1", &["maria@example.com"], signer, "record-ca", 3600);
         let certificate = fake.account_certificate("acct-1");
@@ -603,7 +680,8 @@ mod tests {
             3600,
         );
         assert_eq!(apple.verify_record(&misnamed), None);
-        // A record openssl can't read: discovery fails open.
-        assert!(contacts.may_discover(&apple, Some(b"junk")));
+        // No record, or one openssl can't read: not seen.
+        assert!(!contacts.may_discover(&apple, Some(b"junk")));
+        assert!(!contacts.may_discover(&apple, None));
     }
 }

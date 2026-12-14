@@ -60,10 +60,15 @@ pub struct On {
     /// Contacts Only peers see and accept this one (ID-5).
     #[arg(long)]
     identity: Option<PathBuf>,
-    /// Contacts Only (§7): a file of lines "Name: address, address". It
-    /// names the contacts among senders and receivers.
+    /// Contacts Only (§7): the contacts, a folder of vCards (as vdirsyncer
+    /// keeps an address book) or one vCard file. It names the contacts among
+    /// senders and receivers.
     #[arg(long)]
     contacts: Option<PathBuf>,
+    /// The country code of the contacts' phone numbers that have none
+    /// (0170 1234567 is +49 170 1234567).
+    #[arg(long, default_value = "49")]
+    country: String,
     /// Apple's certificates from a folder (root.pem, record-ca.pem,
     /// intermediates.pem) instead of the built-in ones: for tests.
     #[arg(long, hide = true)]
@@ -199,7 +204,7 @@ impl On {
         let mut contacts = self
             .contacts
             .as_deref()
-            .map(Contacts::load)
+            .map(|path| Contacts::load(path, &self.country))
             .unwrap_or_default();
         // This user's own devices are contacts too: the account of the own record.
         contacts.own = record
