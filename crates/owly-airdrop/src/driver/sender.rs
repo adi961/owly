@@ -94,7 +94,8 @@ impl Sender {
     pub async fn discover(&self, addr: SocketAddrV6) -> io::Result<Option<Receiver>> {
         let mut tls = self.connect(addr).await?;
         let response = timeout(DISCOVER_TIMEOUT, async {
-            tls.write_all(&sender::discover_request()).await?;
+            tls.write_all(&sender::discover_request(&self.config))
+                .await?;
             tls.flush().await?;
             read_response(&mut tls).await
         })

@@ -20,7 +20,8 @@ use super::archive::extract::{self, Allowed, RelPath, Rules};
 use super::archive::{self, Unpacked, Unpacker};
 use super::http::{self, BodyDecoder, RequestHead};
 use super::messages::{
-    AskRequest, AskResponse, DiscoverRequest, DiscoverResponse, Offer, STATUS_EVERYONE,
+    AskRequest, AskResponse, DiscoverRequest, DiscoverResponse, Offer, STATUS_CONTACT,
+    STATUS_EVERYONE, STATUS_NOT_A_CONTACT,
 };
 use super::plist;
 
@@ -67,6 +68,23 @@ pub struct Config {
     pub media_capabilities: Vec<u8>,
     pub ask_timeout: Duration,
     pub limits: Limits,
+    /// The receiver's validation record (§7), as `ReceiverRecordData`. Only
+    /// with the certificate it was issued for (ID-5).
+    pub record: Option<Vec<u8>>,
+    /// Contacts Only (ID-3): whether a `/Discover` sender may see this
+    /// receiver. `None` is Everyone mode (ID-4).
+    pub contacts_only: Option<ContactsOnly>,
+}
+
+/// The frontend's answer to a `/Discover` in Contacts Only mode: true for a
+/// sender whose record matches a contact (ID-3).
+#[derive(Clone)]
+pub struct ContactsOnly(pub std::sync::Arc<dyn Fn(&DiscoverRequest) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for ContactsOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContactsOnly")
+    }
 }
 
 impl Config {
@@ -77,6 +95,8 @@ impl Config {
             media_capabilities: br#"{"Version":1}"#.to_vec(),
             ask_timeout: ASK_TIMEOUT,
             limits: Limits::default(),
+            record: None,
+            contacts_only: None,
         }
     }
 }
@@ -503,13 +523,20 @@ impl Connection {
             return;
         };
         self.slots.discover = true;
-        // Everyone mode: every sender may see this receiver (ID-4).
+        // Everyone mode: every sender may see this receiver (ID-4). Contacts
+        // Only: a contact, and nobody else (DISC-2).
+        let status = match &self.config.contacts_only {
+            None => STATUS_EVERYONE,
+            Some(ContactsOnly(is_contact)) if is_contact(&request) => STATUS_CONTACT,
+            Some(_) => STATUS_NOT_A_CONTACT,
+        };
+        let listed = status != STATUS_NOT_A_CONTACT;
         let response = DiscoverResponse {
-            status_code: Some(STATUS_EVERYONE),
-            receiver_computer_name: Some(self.config.computer_name.clone()),
-            receiver_model_name: Some(self.config.model_name.clone()),
-            receiver_media_capabilities: Some(self.config.media_capabilities.clone()),
-            receiver_record: None,
+            status_code: Some(status),
+            receiver_computer_name: listed.then(|| self.config.computer_name.clone()),
+            receiver_model_name: listed.then(|| self.config.model_name.clone()),
+            receiver_media_capabilities: listed.then(|| self.config.media_capabilities.clone()),
+            receiver_record: listed.then(|| self.config.record.clone()).flatten(),
         };
         let body = plist::to_bytes(&response.to_plist());
         self.transmit(http::response(

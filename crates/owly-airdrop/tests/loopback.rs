@@ -147,6 +147,56 @@ veth_test! {
     }
 }
 
+// spec: T-DISC-2, DISC-2, ID-3
+veth_test! {
+    async fn contacts_only_lists_only_contacts(veth: Veth) {
+        use owly_airdrop::proto::receiver::ContactsOnly;
+        let mut config = config();
+        config.record = Some(b"receiver record".to_vec());
+        config.contacts_only = Some(ContactsOnly(std::sync::Arc::new(|request| {
+            request.sender_record.as_deref() == Some(b"a contact".as_slice())
+        })));
+        let _r = receiver(&veth, config).await;
+
+        // No record, or another one: 401 and no name.
+        let mut c = connect(&veth).await;
+        let response = c.request(&post("/Discover", &[], &empty_dict())).await.unwrap();
+        let d = decode(&response.body);
+        assert_eq!(d["StatusCode"].as_integer(), Some(401));
+        assert!(!d.contains_key("ReceiverComputerName"));
+        assert!(sender().discover(veth.to_b(PORT)).await.unwrap().is_none());
+
+        // A contact: 200, the name and the receiver's record.
+        let mut sender_config = sender_proto::Config::new("Test Sender", "0123456789ab");
+        sender_config.record = Some(b"a contact".to_vec());
+        let found = Sender::new(sender_config).unwrap().discover(veth.to_b(PORT)).await.unwrap().unwrap();
+        assert_eq!(found.computer_name, "Test Receiver");
+        assert_eq!(found.record.as_deref(), Some(b"receiver record".as_slice()));
+    }
+}
+
+// spec: ID-5
+veth_test! {
+    async fn a_request_carries_the_client_certificate_and_counts_its_bytes(veth: Veth) {
+        let mut r = receiver(&veth, config()).await;
+        let identity = Identity::generate().unwrap();
+        let config = sender_proto::Config::new("Test Sender", "0123456789ab");
+        let sender = Sender::with_client_identity(config, Some(&identity)).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("photo.jpg"), vec![7; 300_000]).unwrap();
+        let payload = Payload::Files(vec![src.path().join("photo.jpg")]);
+        let to = veth.to_b(PORT);
+        let send = tokio::spawn(async move { sender.send(to, &payload, RECEIVER_FLAGS, None).await });
+        let ReceiverEvent::Request(request) = r.next(10).await else { panic!() };
+        assert_eq!(request.certificate.as_deref(), Some(identity.cert.as_ref()));
+        let written = request.written.clone();
+        request.accept();
+        assert_eq!(send.await.unwrap().unwrap(), Outcome::Delivered);
+        let ReceiverEvent::Received { .. } = r.next(5).await else { panic!() };
+        assert_eq!(written.load(std::sync::atomic::Ordering::Relaxed), 300_000);
+    }
+}
+
 // spec: T-DISC-4, HTTP-2
 veth_test! {
     async fn discover_vectors_are_accepted(veth: Veth) {

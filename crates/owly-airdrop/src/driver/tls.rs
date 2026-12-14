@@ -80,6 +80,16 @@ impl Identity {
 
     /// The identity stored in `dir`, made on first use. The key file is
     /// readable by its owner only.
+    /// An identity from a certificate and its key, both DER: such as the
+    /// one Apple issued for an Apple ID (§7), with which a validation
+    /// record is presented (ID-5).
+    pub fn new(cert: Vec<u8>, pkcs8_key: Vec<u8>) -> Self {
+        Identity {
+            cert: CertificateDer::from(cert),
+            key: PrivatePkcs8KeyDer::from(pkcs8_key),
+        }
+    }
+
     pub fn load_or_generate(dir: &Path) -> io::Result<Self> {
         let (cert_path, key_path) = (dir.join(CERT_FILE), dir.join(KEY_FILE));
         match (std::fs::read(&cert_path), std::fs::read(&key_path)) {

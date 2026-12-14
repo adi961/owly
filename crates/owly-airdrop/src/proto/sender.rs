@@ -73,6 +73,10 @@ pub struct Config {
     pub sender_id: String,
     pub bundle_id: String,
     pub ask_timeout: Duration,
+    /// The sender's validation record (§7), as `SenderRecordData`, which a
+    /// Contacts Only receiver needs (BLE-3, ID-3). Only with the certificate
+    /// it was issued for as the client certificate (ID-5).
+    pub record: Option<Vec<u8>>,
 }
 
 impl Config {
@@ -83,14 +87,19 @@ impl Config {
             sender_id: sender_id.into(),
             bundle_id: "com.apple.finder".into(),
             ask_timeout: ASK_TIMEOUT,
+            record: None,
         }
     }
 }
 
-/// `POST /Discover` with an empty dictionary, which is what every sender
-/// known to work with iOS 18 sends (§6.3).
-pub fn discover_request() -> Vec<u8> {
-    plist_request(Path::Discover, &DiscoverRequest::default().to_plist())
+/// `POST /Discover`: an empty dictionary, which is what every sender known
+/// to work with iOS 18 sends (§6.3), or the sender's record alone.
+pub fn discover_request(config: &Config) -> Vec<u8> {
+    let request = DiscoverRequest {
+        sender_record: config.record.clone(),
+        ..DiscoverRequest::default()
+    };
+    plist_request(Path::Discover, &request.to_plist())
 }
 
 /// A receiver that answered `/Discover`.
@@ -124,7 +133,7 @@ pub fn ask_request(config: &Config, transfer_id: &str, offer: &Offer) -> Vec<u8>
         sender_model_name: config.model_name.clone(),
         sender_id: config.sender_id.clone(),
         bundle_id: config.bundle_id.clone(),
-        sender_record: None,
+        sender_record: config.record.clone(),
         file_icon: None,
         offer: offer.clone(),
         described: String::new(),
@@ -479,7 +488,7 @@ mod tests {
     fn requests_only_known_paths() {
         let config = Config::new("Test", "0123456789ab");
         for request in [
-            discover_request(),
+            discover_request(&config),
             ask_request(&config, "ID", &file_offer()),
             upload_head("ID", Compressor::Gzip, 0),
         ] {

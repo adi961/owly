@@ -59,6 +59,13 @@ pub struct Request {
     pub id: u64,
     pub peer: SocketAddrV6,
     pub ask: AskRequest,
+    /// The sender's client certificate (DER), if it presented one: an
+    /// Apple ID's, which ties `ask.sender_record` to the sender (ID-5).
+    pub certificate: Option<Vec<u8>>,
+    /// Bytes of the upload written so far, uncompressed, to compare with the
+    /// offer's sizes. It counts once the request is accepted; read it as
+    /// often as a progress bar needs.
+    pub written: Arc<AtomicU64>,
     reply: oneshot::Sender<Answer>,
 }
 
@@ -73,6 +80,8 @@ impl Request {
 }
 
 /// What happened, for the frontend. `id` ties a transfer's events together.
+// (A request is the large one, and there are a few a minute at most.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum ReceiverEvent {
     Discovered {
@@ -286,6 +295,13 @@ impl Task {
         let mut tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        let certificate = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .map(|cert| cert.to_vec());
+        let mut written = Arc::new(AtomicU64::new(0));
         let mut conn = Connection::new(self.config.clone());
         let mut buf = vec![0; 64 << 10];
         let mut timer: Option<Instant> = None;
@@ -335,6 +351,8 @@ impl Task {
                             );
                         }
                         id = self.ids.fetch_add(1, Ordering::Relaxed);
+                        // Each request its own count: an earlier one's frontend may still read its own.
+                        written = Arc::new(AtomicU64::new(0));
                         held.update(|s| s.busy = true);
                         let (reply, rx) = oneshot::channel();
                         answer = Some(rx);
@@ -342,6 +360,8 @@ impl Task {
                             id,
                             peer: self.peer,
                             ask,
+                            certificate: certificate.clone(),
+                            written: written.clone(),
                             reply,
                         };
                         // Nobody listening, or too busy: the prompt goes
@@ -377,6 +397,7 @@ impl Task {
                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
                             return self.fail(&mut tls, id, e).await;
                         }
+                        written.fetch_add(data.len() as u64, Ordering::Relaxed);
                     }
                     Event::EndFile => {
                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
