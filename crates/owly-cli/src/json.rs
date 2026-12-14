@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use owly_airdrop::driver::receiver::{ReceiverEvent, Request};
 use owly_airdrop::proto::messages::Offer;
@@ -18,12 +21,35 @@ pub enum Event {
         id: String,
         name: String,
         address: String,
+        /// The contact this receiver is, by the record it answered with.
+        contact: Option<String>,
+        /// Its model, such as iPhone17,1 or MacBookPro18,1.
+        model: Option<String>,
     },
     Request {
         id: u64,
         sender: String,
         items: Vec<String>,
         timeout: u64,
+        /// The contact the sender is (§7), by Apple's record and its
+        /// certificate, or null: "You" for the user's own devices.
+        contact: Option<String>,
+        /// The files' uncompressed bytes, when the sender said.
+        size: Option<u64>,
+        /// The sender's preview of the first item (FileIcon, JPEG 2000),
+        /// in a file of its own, for the request's lifetime.
+        icon: Option<PathBuf>,
+    },
+    /// A request that Contacts Only turned down without asking.
+    Refused {
+        id: u64,
+        sender: String,
+    },
+    /// Bytes of an accepted upload written so far, about four times a second.
+    Progress {
+        id: u64,
+        written: u64,
+        size: Option<u64>,
     },
     Withdrawn {
         id: u64,
@@ -42,8 +68,30 @@ pub enum Event {
     },
 }
 
+/// `owly send --json`: what a send does, from finding the receiver to its end.
+#[derive(Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SendEvent {
+    /// The receiver is found; the request goes to it.
+    Sending {
+        name: String,
+        contact: Option<String>,
+    },
+    Accepted,
+    /// Bytes of the compressed body sent, about four times a second.
+    Progress {
+        sent: u64,
+        total: u64,
+    },
+    Delivered,
+    Declined,
+    Failed {
+        reason: String,
+    },
+}
+
 /// Complete and flush each line so a pipe reader can respond immediately.
-pub fn write_event(output: &mut impl Write, event: &Event) -> io::Result<()> {
+pub fn write_event(output: &mut impl Write, event: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *output, event).map_err(|error| {
         io::Error::new(
             error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
@@ -61,6 +109,38 @@ struct Decision {
     accept: bool,
 }
 
+/// Who a sender is, for a request: the contact's name, or None.
+pub type Who = Box<dyn Fn(&Request) -> Option<String> + Send>;
+
+/// How the receiver answers: everyone asked, or Contacts Only (§7), which
+/// turns down anyone who isn't a contact without asking.
+pub struct Policy {
+    pub who: Who,
+    pub contacts_only: bool,
+    /// Where a request's preview goes, a private folder.
+    pub icons: PathBuf,
+}
+
+impl Policy {
+    #[cfg(test)]
+    pub fn everyone(icons: &Path) -> Self {
+        Policy {
+            who: Box::new(|_| None),
+            contacts_only: false,
+            icons: icons.to_owned(),
+        }
+    }
+}
+
+/// An accepted upload: its written bytes, against the offer's size.
+struct Upload {
+    written: Arc<AtomicU64>,
+    size: Option<u64>,
+    reported: u64,
+}
+
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
 /// Diagnostics stay on stderr. Returning drops unanswered requests (a decline).
 /// Keeping input/output injectable lets tests exercise the actual pipe loop.
 /// With `accept`, each request is accepted once it's reported, and the input
@@ -68,11 +148,14 @@ struct Decision {
 pub async fn receive(
     mut events: mpsc::Receiver<ReceiverEvent>,
     accept: bool,
+    policy: Policy,
     input: impl AsyncBufRead + Unpin,
     mut output: impl Write,
 ) -> io::Result<()> {
-    let mut pending: HashMap<u64, Request> = HashMap::new();
+    let mut pending: HashMap<u64, (Request, Option<u64>)> = HashMap::new();
+    let mut uploads: HashMap<u64, Upload> = HashMap::new();
     let mut lines = input.lines();
+    let mut tick = tokio::time::interval(PROGRESS_EVERY);
     write_event(&mut output, &Event::Ready)?;
     loop {
         tokio::select! {
@@ -80,11 +163,26 @@ pub async fn receive(
                 let Some(line) = line? else { return Ok(()) };
                 match serde_json::from_str::<Decision>(&line) {
                     Ok(answer) => {
-                        if let Some(request) = pending.remove(&answer.id) {
-                            if answer.accept { request.accept(); } else { request.decline(); }
+                        if let Some((request, size)) = pending.remove(&answer.id) {
+                            remove_icon(&policy.icons, answer.id);
+                            if answer.accept {
+                                uploads.insert(answer.id, Upload { written: request.written.clone(), size, reported: 0 });
+                                request.accept();
+                            } else {
+                                request.decline();
+                            }
                         }
                     }
                     Err(error) => eprintln!("invalid decision: {error}"),
+                }
+            }
+            _ = tick.tick() => {
+                for (&id, upload) in &mut uploads {
+                    let written = upload.written.load(Ordering::Relaxed);
+                    if written != upload.reported {
+                        upload.reported = written;
+                        write_event(&mut output, &Event::Progress { id, written, size: upload.size })?;
+                    }
                 }
             }
             event = events.recv() => {
@@ -92,25 +190,42 @@ pub async fn receive(
                 let event = match event {
                     ReceiverEvent::Discovered { .. } => continue,
                     ReceiverEvent::Request(request) => {
-                        let items = match &request.ask.offer {
-                            Offer::Files(files) => files.iter().map(|file| file.name.clone()).collect(),
-                            Offer::Urls(urls) => urls.clone(),
+                        // (openssl when there are contacts: a few milliseconds.)
+                        let contact = (policy.who)(&request);
+                        if policy.contacts_only && contact.is_none() {
+                            let event = Event::Refused { id: request.id, sender: request.ask.sender_computer_name.clone() };
+                            request.decline();
+                            write_event(&mut output, &event)?;
+                            continue;
+                        }
+                        let (items, size) = match &request.ask.offer {
+                            Offer::Files(files) => (
+                                files.iter().map(|file| file.name.clone()).collect(),
+                                files.iter().map(|file| file.size).sum::<Option<u64>>(),
+                            ),
+                            Offer::Urls(urls) => (urls.clone(), None),
                         };
+                        let icon = request.ask.file_icon.as_deref().and_then(|icon| write_icon(&policy.icons, request.id, icon));
                         let event = Event::Request {
                             id: request.id,
                             sender: request.ask.sender_computer_name.clone(),
                             items,
                             timeout: owly_airdrop::proto::receiver::ASK_TIMEOUT.as_secs(),
+                            contact,
+                            size,
+                            icon,
                         };
-                        pending.insert(request.id, request);
+                        pending.insert(request.id, (request, size));
                         event
                     }
                     ReceiverEvent::Withdrawn { id } => {
                         pending.remove(&id);
+                        remove_icon(&policy.icons, id);
                         Event::Withdrawn { id }
                     }
                     ReceiverEvent::Received { id, paths } => {
                         pending.remove(&id);
+                        uploads.remove(&id);
                         Event::Received { id, paths }
                     }
                     ReceiverEvent::Urls { id, urls } => {
@@ -119,18 +234,37 @@ pub async fn receive(
                     }
                     ReceiverEvent::Failed { id, reason } => {
                         pending.remove(&id);
+                        uploads.remove(&id);
                         Event::Failed { id, reason }
                     }
                 };
                 write_event(&mut output, &event)?;
                 if accept {
-                    for (_, request) in pending.drain() {
+                    for (id, (request, size)) in pending.drain() {
+                        remove_icon(&policy.icons, id);
+                        uploads.insert(id, Upload { written: request.written.clone(), size, reported: 0 });
                         request.accept();
                     }
                 }
             }
         }
     }
+}
+
+fn icon_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.jp2"))
+}
+
+/// The sender's preview in a file of its own. It's the sender's bytes: a
+/// frontend decodes it as untrusted (SEC-4).
+fn write_icon(dir: &Path, id: u64, icon: &[u8]) -> Option<PathBuf> {
+    let path = icon_path(dir, id);
+    std::fs::write(&path, icon).ok()?;
+    Some(path)
+}
+
+fn remove_icon(dir: &Path, id: u64) {
+    let _ = std::fs::remove_file(icon_path(dir, id));
 }
 
 #[cfg(test)]
@@ -183,6 +317,8 @@ mod tests {
                 id: "abc".into(),
                 name: name.into(),
                 address: "[fe80::1%4]:8770".into(),
+                contact: None,
+                model: None,
             },
         )
         .unwrap();
@@ -191,7 +327,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
         assert_eq!(
             value,
-            json!({"event":"receiver","id":"abc","name":name,"address":"[fe80::1%4]:8770"})
+            json!({"event":"receiver","id":"abc","name":name,"address":"[fe80::1%4]:8770","contact":null,"model":null})
         );
     }
 
@@ -253,9 +389,16 @@ mod tests {
         drop(tx);
         let (_keep_input_open, input) = tokio::io::duplex(256);
         let mut bytes = Vec::new();
-        receive(rx, false, BufReader::new(input), &mut bytes)
-            .await
-            .unwrap();
+        let icons = tempfile::tempdir().unwrap();
+        receive(
+            rx,
+            false,
+            Policy::everyone(icons.path()),
+            BufReader::new(input),
+            &mut bytes,
+        )
+        .await
+        .unwrap();
         let values: Vec<serde_json::Value> = String::from_utf8(bytes)
             .unwrap()
             .lines()
@@ -279,7 +422,13 @@ mod tests {
         let mut output = Vec::new();
         tokio::time::timeout(
             Duration::from_secs(1),
-            receive(rx, false, &b""[..], &mut output),
+            receive(
+                rx,
+                false,
+                Policy::everyone(&std::env::temp_dir()),
+                &b""[..],
+                &mut output,
+            ),
         )
         .await
         .unwrap()
@@ -340,6 +489,7 @@ mod tests {
         let frontend = tokio::spawn(receive(
             rx,
             action == "auto",
+            Policy::everyone(dir.path()),
             BufReader::new(reader),
             Lines(lines, Vec::new()),
         ));
@@ -347,7 +497,7 @@ mod tests {
         let event = output.recv().await.unwrap();
         assert_eq!(
             event,
-            json!({"event":"request","id":id,"sender":"sender","items":["https://example.org"],"timeout":15})
+            json!({"event":"request","id":id,"sender":"sender","items":["https://example.org"],"timeout":15,"contact":null,"size":null,"icon":null})
         );
         match action {
             "accept" | "decline" => {

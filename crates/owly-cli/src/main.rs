@@ -18,6 +18,7 @@
 mod airdrop;
 mod bluez;
 mod capture;
+mod contacts;
 mod doctor;
 mod json;
 mod radio;

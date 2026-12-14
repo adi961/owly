@@ -16,6 +16,10 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.3"
+# A validation record's contents (Apple-signed: §7), and the hashes of addresses.
+plist = "1"
+sha2 = "0.10"
+tempfile = "3"
 nix = { version = "0.31", default-features = false, features = ["hostname", "net", "signal", "user"] }
 owly-airdrop = { path = "../owly-airdrop", features = ["mdns"] }
 owly-awdl = { path = "../owly-awdl" }

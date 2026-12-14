@@ -30,6 +30,7 @@ use owlyd::api::{self, LinkInfo, RadioProxy};
 use tokio::io::AsyncBufReadExt;
 
 use crate::bluez::{BluezAdvertiser, Registration};
+use crate::contacts::{Apple, Contacts};
 use crate::json::{self, Event as JsonEvent};
 
 /// Apple's receivers listen here (MDNS-1), and an AWDL peer with no mDNS
@@ -50,6 +51,50 @@ pub struct On {
     /// The name others see (default: the host name).
     #[arg(long)]
     name: Option<String>,
+    /// The model others see, from which an Apple device chooses this
+    /// one's icon, such as MacBookPro18,1.
+    #[arg(long, default_value = "Linux")]
+    model: String,
+    /// An Apple identity (§7): a folder with cert.der, key.der (PKCS #8)
+    /// and record.cms, the validation record issued with them. With it,
+    /// Contacts Only peers see and accept this one (ID-5).
+    #[arg(long)]
+    identity: Option<PathBuf>,
+    /// Contacts Only (§7): a file of lines "Name: address, address". It
+    /// names the contacts among senders and receivers.
+    #[arg(long)]
+    contacts: Option<PathBuf>,
+    /// Apple's certificates from a folder (root.pem, record-ca.pem,
+    /// intermediates.pem) instead of the built-in ones: for tests.
+    #[arg(long, hide = true)]
+    apple: Option<PathBuf>,
+}
+
+/// Who this side is: its name and model, and its Apple identity if it has
+/// one; and whom it knows.
+struct Me {
+    name: String,
+    model: String,
+    identity: Option<Identity>,
+    record: Option<Vec<u8>>,
+    contacts: Contacts,
+    apple: Apple,
+}
+
+impl Me {
+    fn sender(&self) -> io::Result<Sender> {
+        let mut config = sender::Config::new(self.name.clone(), random_service_id()?);
+        config.model_name = self.model.clone();
+        config.record = self.record.clone();
+        Sender::with_client_identity(config, self.identity.as_ref())
+    }
+
+    /// The contact a receiver is, by the record it answered with. (Its
+    /// certificate isn't checked: this only names it in a list.)
+    fn receiver_contact(&self, record: Option<&[u8]>) -> Option<String> {
+        let record = self.apple.verify_record(record?).filter(|r| !r.expired)?;
+        self.contacts.who(&record)
+    }
 }
 
 #[derive(clap::Args)]
@@ -69,6 +114,10 @@ pub struct ReceiveArgs {
     /// Accept every request without asking (ASK-3).
     #[arg(long)]
     accept: bool,
+    /// Contacts Only (§7): only contacts (--contacts) and the identity's own
+    /// devices see this receiver, and anyone else's request is turned down.
+    #[arg(long, requires = "contacts")]
+    contacts_only: bool,
     /// Don't announce over mDNS, for when another responder does.
     #[arg(long)]
     no_mdns: bool,
@@ -109,6 +158,9 @@ pub struct SendArgs {
     /// Send a link instead of files.
     #[arg(long)]
     url: Vec<String>,
+    /// Emit JSON Lines events (docs/cli-json.md).
+    #[arg(long)]
+    json: bool,
     /// How long to look for the receiver.
     #[arg(long, default_value_t = 30)]
     seconds: u64,
@@ -119,7 +171,7 @@ pub struct SendArgs {
 }
 
 impl On {
-    fn resolve(&self) -> io::Result<(Interface, String)> {
+    fn resolve(&self) -> io::Result<(Interface, Me)> {
         // rustls needs a crypto provider chosen; ring is owly-cli's.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let iface = Interface::lookup(&self.iface)?;
@@ -127,13 +179,55 @@ impl On {
             Some(name) => name.clone(),
             None => nix::unistd::gethostname()?.to_string_lossy().into_owned(),
         };
-        Ok((iface, name))
+        let apple = match &self.apple {
+            Some(dir) => Apple::from_dir(dir)?,
+            None => Apple::default(),
+        };
+        let (identity, record) = match &self.identity {
+            Some(dir) => {
+                let read = |file: &str| {
+                    std::fs::read(dir.join(file))
+                        .map_err(|e| io::Error::other(format!("{}: {e}", dir.join(file).display())))
+                };
+                (
+                    Some(Identity::new(read("cert.der")?, read("key.der")?)),
+                    Some(read("record.cms")?),
+                )
+            }
+            None => (None, None),
+        };
+        let mut contacts = self
+            .contacts
+            .as_deref()
+            .map(Contacts::load)
+            .unwrap_or_default();
+        // This user's own devices are contacts too: the account of the own record.
+        contacts.own = record
+            .as_deref()
+            .and_then(|r| apple.verify_record(r))
+            .map(|r| r.account);
+        if record.is_some() && contacts.own.is_none() {
+            eprintln!(
+                "the identity's record doesn't verify: Contacts Only peers won't know this one"
+            );
+        }
+        Ok((
+            iface,
+            Me {
+                name,
+                model: self.model.clone(),
+                identity,
+                record,
+                contacts,
+                apple,
+            },
+        ))
     }
 }
 
 /// `owly receive`.
 pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, String> {
-    let (iface, name) = args.on.resolve().map_err(|e| e.to_string())?;
+    let (iface, me) = args.on.resolve().map_err(|e| e.to_string())?;
     let announce = match Lease::find(bus, &iface.name).await {
         Ok(lease) => lease.link.announce,
         Err(e) => {
@@ -141,7 +235,7 @@ pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, S
             None
         }
     };
-    run_receiver(&iface, name, burst(announce), args)
+    run_receiver(&iface, me, burst(announce), args)
         .await
         .map_err(|e| e.to_string())
 }
@@ -150,9 +244,9 @@ pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, S
 /// radio's AWDL peers (DISC-5), as `owly send` finds them.
 pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, String> {
     async {
-        let (iface, name) = args.on.resolve()?;
+        let (iface, me) = args.on.resolve()?;
         let _advert = advertise(args.no_ble).await;
-        let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
+        let sender = me.sender()?;
         let limit = Duration::from_secs(args.seconds);
         let deadline = tokio::time::Instant::now() + limit;
         let lease = Lease::find(bus, &iface.name)
@@ -170,6 +264,8 @@ pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, Str
                             id: r.instance.clone(),
                             name: r.name.clone(),
                             address: r.addr.to_string(),
+                            contact: me.receiver_contact(r.record.as_deref()),
+                            model: r.model.clone(),
                         },
                     ) {
                         *output_error.borrow_mut() = Some(e);
@@ -212,11 +308,12 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
         to,
         mac,
         url,
+        json,
         seconds,
         no_ble,
         files,
     } = args;
-    let (iface, name) = on.resolve()?;
+    let (iface, me) = on.resolve()?;
     let payload = match (url.is_empty(), files.is_empty()) {
         (false, true) => Payload::Urls(url),
         (true, false) => Payload::Files(
@@ -228,7 +325,7 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
         _ => return Err(io::Error::other("give either files or --url, not both")),
     };
     let _advert = advertise(no_ble).await;
-    let sender = Sender::new(sender::Config::new(name, random_service_id()?))?;
+    let sender = me.sender()?;
     let target = match mac {
         Some(mac) => {
             let addr =
@@ -242,6 +339,8 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
                 addr,
                 // UP-1b: no TXT to say, and Apple receivers take DVZip.
                 flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+                model: receiver.model_name,
+                record: receiver.record,
             }
         }
         None => {
@@ -264,34 +363,57 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
         }
     };
     eprintln!("sending to {:?} at {}", target.name, target.addr);
+    let say = |event: json::SendEvent| json::write_event(&mut io::stdout(), &event);
+    if json {
+        let contact = me.receiver_contact(target.record.as_deref());
+        say(json::SendEvent::Sending {
+            name: target.name.clone(),
+            contact,
+        })?;
+    }
     let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
+        let mut last = tokio::time::Instant::now();
         while let Some(event) = updates.recv().await {
             match event {
+                Event::Accepted if json => say(json::SendEvent::Accepted)?,
                 Event::Accepted => eprintln!("accepted"),
+                Event::Progress(p) if json => {
+                    if last.elapsed() >= Duration::from_millis(250) || p.sent == p.total {
+                        last = tokio::time::Instant::now();
+                        say(json::SendEvent::Progress {
+                            sent: p.sent,
+                            total: p.total,
+                        })?;
+                    }
+                }
                 Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
             }
         }
-        eprintln!();
+        if !json {
+            eprintln!();
+        }
+        io::Result::Ok(())
     });
     let outcome = sender
         .send(target.addr, &payload, target.flags, Some(events))
         .await?;
-    let _ = printer.await;
-    Ok(match outcome {
-        Outcome::Delivered => {
-            println!("delivered");
-            ExitCode::SUCCESS
+    printer.await.map_err(io::Error::other)??;
+    let (event, code) = match outcome {
+        Outcome::Delivered => (json::SendEvent::Delivered, ExitCode::SUCCESS),
+        Outcome::Declined => (json::SendEvent::Declined, ExitCode::from(1)),
+        Outcome::Failed(reason) => (json::SendEvent::Failed { reason }, ExitCode::from(2)),
+    };
+    if json {
+        say(event)?;
+    } else {
+        match event {
+            json::SendEvent::Failed { reason } => println!("failed: {reason}"),
+            json::SendEvent::Declined => println!("declined"),
+            _ => println!("delivered"),
         }
-        Outcome::Declined => {
-            println!("declined");
-            ExitCode::from(1)
-        }
-        Outcome::Failed(reason) => {
-            println!("failed: {reason}");
-            ExitCode::from(2)
-        }
-    })
+    }
+    Ok(code)
 }
 
 struct Interface {
@@ -586,6 +708,8 @@ async fn discover_peers(
                 addr,
                 // UP-1b: no TXT to say, and Apple receivers take DVZip.
                 flags: RECEIVER_FLAGS | SUPPORTS_DVZIP,
+                model: receiver.model_name,
+                record: receiver.record,
             };
             if on_listed(listed) {
                 return;
@@ -629,6 +753,9 @@ struct Listed {
     name: String,
     addr: SocketAddrV6,
     flags: u32,
+    /// What the receiver answered `/Discover` with.
+    model: Option<String>,
+    record: Option<Vec<u8>>,
 }
 
 /// BROWSING and DISCOVERING (§8.1): each resolved instance gets a
@@ -658,6 +785,8 @@ async fn browse_receivers(
                     name: receiver.computer_name,
                     addr,
                     flags: found.flags,
+                    model: receiver.model_name,
+                    record: receiver.record,
                 };
                 if on_listed(&listed) {
                     return Ok(());
@@ -671,7 +800,7 @@ async fn browse_receivers(
 
 async fn run_receiver(
     iface: &Interface,
-    name: String,
+    me: Me,
     burst: Option<mdns::Burst>,
     args: ReceiveArgs,
 ) -> io::Result<ExitCode> {
@@ -681,6 +810,7 @@ async fn run_receiver(
         accept,
         no_mdns,
         flags,
+        contacts_only,
         ..
     } = args;
     let state = std::env::var_os("XDG_STATE_HOME")
@@ -688,9 +818,23 @@ async fn run_receiver(
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
         .ok_or_else(|| io::Error::other("no XDG_STATE_HOME or HOME"))?
         .join("owly");
-    let identity = Identity::load_or_generate(&state)?;
+    let identity = match &me.identity {
+        Some(identity) => identity.clone(),
+        None => Identity::load_or_generate(&state)?,
+    };
+    let name = me.name.clone();
     let mut config = Config::new(name.clone());
-    config.model_name = "Linux".into();
+    config.model_name = me.model.clone();
+    config.record = me.record.clone();
+    let (contacts, apple) = (std::sync::Arc::new(me.contacts), me.apple);
+    if contacts_only {
+        let (contacts, apple) = (contacts.clone(), apple.clone());
+        config.contacts_only = Some(owly_airdrop::proto::receiver::ContactsOnly(
+            std::sync::Arc::new(move |request| {
+                contacts.may_discover(&apple, request.sender_record.as_deref())
+            }),
+        ));
+    }
     let addr = SocketAddrV6::new(iface.addr, port, 0, iface.index);
     let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
     tokio::spawn(receiver.run());
@@ -720,8 +864,20 @@ async fn run_receiver(
 
     if args.json {
         let input = tokio::io::BufReader::new(tokio::io::stdin());
+        let icons = tempfile::Builder::new().prefix("owly-icons.").tempdir()?;
+        let policy = json::Policy {
+            who: Box::new(move |request| {
+                contacts.sender(
+                    &apple,
+                    request.ask.sender_record.as_deref(),
+                    request.certificate.as_deref(),
+                )
+            }),
+            contacts_only,
+            icons: icons.path().to_owned(),
+        };
         tokio::select! {
-            result = json::receive(events, accept, input, io::stdout()) => result?,
+            result = json::receive(events, accept, policy, input, io::stdout()) => result?,
             _ = tokio::signal::ctrl_c() => {},
         }
         return Ok(ExitCode::SUCCESS);

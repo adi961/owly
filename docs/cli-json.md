@@ -38,7 +38,7 @@ Each distinct answering endpoint is listed as:
 {"event":"receiver","id":"0123456789ab","name":"Example iPhone","address":"[fe80::1%4]:8770"}
 ```
 
-`id` is the receiver's service ID or AWDL address and can be passed to `owly send --to ID -- FILES...`. `address` is the resolved scoped IPv6 endpoint; it is not an argument to `--to`. Discovery remains limited by `--seconds`. No receivers found means a successful empty stdout stream. There is no browse ready or completion event; the process exit terminates the stream.
+`id` is the receiver's service ID or AWDL address and can be passed to `owly send --to ID -- FILES...`. Each event also has `contact` (the contact the receiver is, by the record it answered with, or `null`) and `model` (its model, such as `MacBookPro18,1`, or `null`). `address` is the resolved scoped IPv6 endpoint; it is not an argument to `--to`. Discovery remains limited by `--seconds`. No receivers found means a successful empty stdout stream. There is no browse ready or completion event; the process exit terminates the stream.
 
 ## Receiving
 
@@ -51,7 +51,9 @@ The receiver emits `ready` after binding and completing its configured mDNS regi
 | Event | Fields | Meaning |
 | --- | --- | --- |
 | `ready` | none | Receiver startup completed. |
-| `request` | `id`, `sender`, `items`, `timeout` | Sender asks for approval. `items` lists offered filenames or URLs. `timeout` is the receiver's approval timeout in seconds, currently 15. |
+| `request` | `id`, `sender`, `items`, `timeout`, `contact`, `size`, `icon` | Sender asks for approval. `items` lists offered filenames or URLs. `timeout` is the receiver's approval timeout in seconds, currently 15. `contact` is the contact the sender is (below), or `null`. `size` is the files' uncompressed bytes when the sender gave them, else `null`. `icon` is the path of the sender's preview (JPEG 2000, the sender's bytes: decode it as untrusted), removed once answered, or `null`. |
+| `refused` | `id`, `sender` | With `--contacts-only`: a request from someone who is not a contact, turned down without asking. |
+| `progress` | `id`, `written`, `size` | An accepted upload: bytes written so far, about four times a second while it runs. |
 | `withdrawn` | `id` | The sender withdrew or the approval timer expired; remove the prompt. |
 | `received` | `id`, `paths` | Transfer completed and files were committed to the destination. |
 | `urls` | `id`, `urls` | Accepted links; they are displayed, never automatically opened. |
@@ -78,3 +80,26 @@ Without `--accept`, keep stdin open while waiting for transfers. EOF stops the r
 ## Frontend lifecycle
 
 Use separate pipes and argument arrays when launching commands. Hold the radio process for the session, wait for its ready event, start the receiver, then use browse and send as needed. Close the receiver's input (with `--accept`, signal it instead) and stop other frontend children when shutting down; terminate the radio process through its normal cleanup signal. Frontends do not need to run AirDrop processes as root.
+
+## Sending
+
+```sh
+owly send --json --to "Example iPhone" -- photo.jpg
+```
+
+| Event | Fields | Meaning |
+| --- | --- | --- |
+| `sending` | `name`, `contact` | The receiver is found; the request goes to it. |
+| `accepted` | none | The receiver accepted. |
+| `progress` | `sent`, `total` | Bytes of the compressed body sent, about four times a second. |
+| `delivered`, `declined` | none | The end. |
+| `failed` | `reason` | The end. |
+
+## Contacts Only
+
+Every AirDrop command takes `--identity DIR`, `--contacts FILE` and `--model NAME`:
+
+- `--identity DIR`: an Apple identity, `cert.der`, `key.der` (PKCS #8) and `record.cms`, the validation record issued with them (§7). Senders and receivers present it, so peers in Contacts Only mode see and accept this computer (ID-5), and they may show it as its owner.
+- `--contacts FILE`: lines `Name: address, address`, with email addresses and phone numbers (with the country code), `#` for comments. A peer is a contact when its validation record is signed by Apple, one of its hashes is a contact's, and, for a sender, the client certificate it presented chains to Apple and names the record's account. The identity's own account is always a contact, named `You`.
+- `owly receive --contacts-only`: only contacts see this receiver (`/Discover` answers anyone else `401`), and anyone else's request is turned down, as `refused`.
+- `--model`: the model Apple devices choose this computer's icon from, such as `MacBookPro18,1`.
