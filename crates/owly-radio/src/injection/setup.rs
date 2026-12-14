@@ -13,7 +13,7 @@ use owly_awdl::{Channel, Presence, RadioConstraints};
 
 use crate::radio::{Announce, Error, MacAddr};
 
-use super::{AP, GO, IBSS, MONITOR, Settings};
+use super::{AP, GO, IBSS, LISTEN_MS, MONITOR, P2P_DEVICE, Settings};
 use crate::journal::{Journal, Step};
 use crate::nl80211::{IfType, Kind};
 use crate::probe::{self, Station, social_channel};
@@ -37,6 +37,16 @@ pub(crate) struct Prepared {
     pub rejoin: Option<(String, u32, Duration)>,
     /// The station a concurrent session runs beside.
     pub beside: Option<Beside>,
+    /// The P2P device a concurrent session keeps listening on its channel.
+    pub listen: Option<Listen>,
+}
+
+/// A P2P device listening (remaining on channel) on `freq`, which the
+/// session renews for as long as it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Listen {
+    pub wdev: u64,
+    pub freq: u32,
 }
 
 /// The connected station a concurrent session runs beside, and its AP's
@@ -204,9 +214,11 @@ impl Setup<'_> {
                 Error::no_radio("Couldn't start the P2P group owner on any of AirDrop's channels.")
             })?;
         self.monitor(Kind::Monitor { active: false }, mac)?;
+        let listen = self.listen(freq);
         let channel = social_channel(freq).expect("a social channel");
         tracing::info!(
             station = %name, driver = %self.station.driver, channel,
+            listening = listen.is_some(),
             "P2P group owner on channel {channel}, beside {name} on {station_freq} MHz"
         );
         let radio = RadioConstraints {
@@ -218,7 +230,71 @@ impl Setup<'_> {
             station: name,
             freq: station_freq,
         });
+        prepared.listen = listen;
         Ok(prepared)
+    }
+
+    /// Concurrent mode: the card's P2P device listening on the GO's
+    /// channel. A GO's receive filter (iwlwifi's) passes up only what's
+    /// addressed to it, and the monitor beside it doesn't change that, so
+    /// the phone's action frames, which are broadcast, never reach AWDL:
+    /// the phone sends us data, but never becomes a peer (an AX211
+    /// `8086:51f0` on firmware 89.b20dcd1f.0, kernel 7.3.4, rx_action 0).
+    /// A P2P device remaining on a channel passes up every management
+    /// frame there. The card's own P2P device if it has one, started if it
+    /// isn't; else one of ours. Without one, or where it won't listen, the
+    /// session goes on without it.
+    fn listen(&mut self, freq: u32) -> Option<Listen> {
+        let ops = self.ops;
+        let phy = self.station.phy.clone();
+        if !ops
+            .wiphy(&phy)
+            .is_some_and(|w| w.supports(IfType::P2pDevice))
+        {
+            return None;
+        }
+        let (wdev, added) = match ops.p2p_device(&phy) {
+            Some(wdev) => (wdev, false),
+            None => {
+                let wdev = ops
+                    .add_p2p_device(&phy, P2P_DEVICE)
+                    .inspect_err(|e| tracing::info!("no P2P device to listen with: {e}"))
+                    .ok()?;
+                if self.record(Step::P2pDevice { wdev, delete: true }).is_err() {
+                    let _ = ops.del_wdev(wdev);
+                    return None;
+                }
+                (wdev, true)
+            }
+        };
+        match ops.remain_on_channel(wdev, freq, LISTEN_MS) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(nix::libc::ENETDOWN) => {
+                // Stopped (or just added): ours to start, and to stop again.
+                if !added
+                    && self
+                        .record(Step::P2pDevice {
+                            wdev,
+                            delete: false,
+                        })
+                        .is_err()
+                {
+                    return None;
+                }
+                if let Err(e) = ops
+                    .start_p2p_device(wdev)
+                    .and_then(|()| ops.remain_on_channel(wdev, freq, LISTEN_MS))
+                {
+                    tracing::warn!("the P2P device won't listen on {freq} MHz: {e}");
+                    return None;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("the P2P device won't listen on {freq} MHz: {e}");
+                return None;
+            }
+        }
+        Some(Listen { wdev, freq })
     }
 
     /// Exclusive and active-monitor modes: the station off the air, and
@@ -342,6 +418,7 @@ impl Setup<'_> {
             hostapd,
             rejoin: None,
             beside: None,
+            listen: None,
         }
     }
 

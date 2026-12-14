@@ -17,7 +17,9 @@
 //!   AP is on, and a P2P group owner on a MAC of its own gives the card a
 //!   second channel, a social one, where it ACKs the phone. The monitor
 //!   carries the GO's MAC, AWDL runs fixed to the GO's channel, and the
-//!   firmware shares its time between the two.
+//!   firmware shares its time between the two. The GO passes up only what's
+//!   addressed to it, so the card's P2P device listens on the GO's channel
+//!   too, for the phone's broadcast action frames.
 //!
 //! AWDL itself is owly-awdl's ([`crate::native`]), which makes `awdl0` on
 //! the AWDL address, the station's (AWDL-2), with its link-local address
@@ -40,7 +42,7 @@ use crate::native::Native;
 use crate::quirks::Quirks;
 use crate::rundir::RunDir;
 use crate::sys::{Ops, System};
-use setup::Beside;
+use setup::{Beside, Listen};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -54,6 +56,12 @@ pub const IBSS: &str = "owlyibss0";
 pub const AP: &str = "owlyap0";
 /// Concurrent mode's P2P group owner.
 pub const GO: &str = "owlygo0";
+/// The P2P device concurrent mode adds to listen with, where the card has
+/// none of its own. It has no netdev; this only names it.
+pub const P2P_DEVICE: &str = "owlyp2p0";
+/// How long each of concurrent mode's listens on the GO's channel lasts. A
+/// new one is asked for as each ends, so the P2P device stays there.
+pub const LISTEN_MS: u32 = 500;
 
 /// Where hostapd is, when a package says at build time (`OWLY_HOSTAPD`).
 const HOSTAPD: Option<&str> = option_env!("OWLY_HOSTAPD");
@@ -264,6 +272,7 @@ impl Injection {
             prepared.hostapd,
             prepared.rejoin,
             prepared.beside,
+            prepared.listen,
             node.failed(),
             stopped,
             state_tx,
@@ -348,13 +357,16 @@ impl Backend for Injection {
 
 /// Watches AWDL, the monitor interface, hostapd and a concurrent session's
 /// station until told to stop, and reports the first of them to fail as the
-/// link lost; `awdl0` lasts as long as AWDL does. Hands hostapd back, for
-/// reaping once the journal has stopped it.
+/// link lost; `awdl0` lasts as long as AWDL does. Keeps a concurrent
+/// session's P2P device listening. Hands hostapd back, for reaping once the
+/// journal has stopped it.
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
     ops: Arc<dyn Ops>,
     mut hostapd: Option<Child>,
     rejoin: Option<(String, u32, Duration)>,
     beside: Option<Beside>,
+    listen: Option<Listen>,
     mut failed: watch::Receiver<Option<String>>,
     mut stopped: watch::Receiver<bool>,
     state: watch::Sender<LinkState>,
@@ -365,6 +377,14 @@ async fn supervise(
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
     });
+    // The setup's listen is running: the next is asked for as it ends.
+    let mut listen_tick = listen.map(|_| {
+        let every = Duration::from_millis(LISTEN_MS.into());
+        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    });
+    let mut listen_failing = false;
     let mut unanswered = 0;
     let lost = |why: String| {
         tracing::warn!("link lost: {why}");
@@ -399,6 +419,32 @@ async fn supervise(
                 .await;
                 if let Ok(Err(e)) = joined {
                     tracing::warn!("rejoining the ad-hoc cell: {e}");
+                }
+            }
+            _ = async {
+                match listen_tick.as_mut() {
+                    Some(t) => drop(t.tick().await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(Listen { wdev, freq }) = listen else { continue };
+                let ops = ops.clone();
+                let listened = tokio::task::spawn_blocking(move || {
+                    ops.remain_on_channel(wdev, freq, LISTEN_MS)
+                })
+                .await;
+                // Not the link lost: AWDL goes on, it only hears less.
+                // Said once, and again once it's back.
+                match listened {
+                    Ok(Err(e)) if !listen_failing => {
+                        listen_failing = true;
+                        tracing::warn!("the P2P device stopped listening on {freq} MHz: {e}");
+                    }
+                    Ok(Ok(())) if listen_failing => {
+                        listen_failing = false;
+                        tracing::info!("the P2P device is listening on {freq} MHz again");
+                    }
+                    _ => {}
                 }
             }
             _ = check.tick() => {

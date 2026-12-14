@@ -68,6 +68,17 @@ pub trait Ops: Send + Sync {
     fn leave_ibss(&self, iface: &str) -> io::Result<()>;
     /// Starts a P2P group owner on `freq` (HT20), beaconing as `mac`.
     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()>;
+    /// The wiphy's P2P device, by its wdev ID, if it has one.
+    fn p2p_device(&self, phy: &str) -> Option<u64>;
+    /// Adds a P2P device to the wiphy, down; returns its wdev ID.
+    fn add_p2p_device(&self, phy: &str, name: &str) -> io::Result<u64>;
+    /// Deletes a wdev that has no netdev, such as a P2P device.
+    fn del_wdev(&self, wdev: u64) -> io::Result<()>;
+    fn start_p2p_device(&self, wdev: u64) -> io::Result<()>;
+    fn stop_p2p_device(&self, wdev: u64) -> io::Result<()>;
+    /// Has a wdev listen on `freq` for `ms` milliseconds (remain on
+    /// channel). `ENETDOWN` for a P2P device that isn't started.
+    fn remain_on_channel(&self, wdev: u64, freq: u32, ms: u32) -> io::Result<()>;
     /// Sets `/proc/sys/<key>`, with `key` in slashes.
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()>;
     /// mt76's debugfs directory for this wiphy.
@@ -292,6 +303,32 @@ impl Ops for System {
 
     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()> {
         Nl80211::open()?.start_go(self.ifindex(iface)?, freq, mac)
+    }
+
+    fn p2p_device(&self, phy: &str) -> Option<u64> {
+        let wiphy = self.wiphy_index(phy).ok()?;
+        Nl80211::open().ok()?.p2p_device(wiphy).ok()?
+    }
+
+    fn add_p2p_device(&self, phy: &str, name: &str) -> io::Result<u64> {
+        let wiphy = self.wiphy_index(phy)?;
+        Nl80211::open()?.new_p2p_device(wiphy, name)
+    }
+
+    fn del_wdev(&self, wdev: u64) -> io::Result<()> {
+        Nl80211::open()?.del_wdev(wdev)
+    }
+
+    fn start_p2p_device(&self, wdev: u64) -> io::Result<()> {
+        Nl80211::open()?.start_p2p_device(wdev)
+    }
+
+    fn stop_p2p_device(&self, wdev: u64) -> io::Result<()> {
+        Nl80211::open()?.stop_p2p_device(wdev)
+    }
+
+    fn remain_on_channel(&self, wdev: u64, freq: u32, ms: u32) -> io::Result<()> {
+        Nl80211::open()?.remain_on_channel(wdev, freq, ms)
     }
 
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()> {

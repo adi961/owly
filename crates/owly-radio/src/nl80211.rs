@@ -9,7 +9,7 @@ use std::io;
 
 use crate::radio::MacAddr;
 
-use crate::netlink::{Attrs, Genl, NLM_F_DUMP, as_str, as_u32, attr, attrs};
+use crate::netlink::{Attrs, Genl, NLM_F_DUMP, as_str, as_u32, as_u64, attr, attrs};
 
 const CMD_GET_WIPHY: u8 = 1;
 const CMD_SET_WIPHY: u8 = 2;
@@ -23,6 +23,9 @@ const CMD_GET_REG: u8 = 31;
 const CMD_JOIN_IBSS: u8 = 43;
 const CMD_LEAVE_IBSS: u8 = 44;
 const CMD_DISCONNECT: u8 = 48;
+const CMD_REMAIN_ON_CHANNEL: u8 = 55;
+const CMD_START_P2P_DEVICE: u8 = 89;
+const CMD_STOP_P2P_DEVICE: u8 = 90;
 
 const ATTR_WIPHY: u16 = 1;
 const ATTR_WIPHY_NAME: u16 = 2;
@@ -44,10 +47,12 @@ const ATTR_WIPHY_CHANNEL_TYPE: u16 = 39;
 const ATTR_SSID: u16 = 52;
 const ATTR_AUTH_TYPE: u16 = 53;
 const ATTR_FREQ_FIXED: u16 = 60;
+const ATTR_DURATION: u16 = 87;
 const ATTR_AP_ISOLATE: u16 = 96;
 const ATTR_INTERFACE_COMBINATIONS: u16 = 120;
 const ATTR_SOFTWARE_IFTYPES: u16 = 121;
 const ATTR_HIDDEN_SSID: u16 = 126;
+const ATTR_WDEV: u16 = 153;
 const ATTR_FEATURE_FLAGS: u16 = 143;
 const ATTR_CHANNEL_WIDTH: u16 = 159;
 const ATTR_CENTER_FREQ1: u16 = 160;
@@ -83,6 +88,9 @@ pub enum IfType {
     Ap,
     Monitor,
     P2pGo,
+    /// P2P discovery: a wdev with no netdev, which can listen on a channel
+    /// (remain on it) beside the card's other interfaces.
+    P2pDevice,
     Other(u32),
 }
 
@@ -94,6 +102,7 @@ impl IfType {
             3 => IfType::Ap,
             6 => IfType::Monitor,
             9 => IfType::P2pGo,
+            10 => IfType::P2pDevice,
             n => IfType::Other(n),
         }
     }
@@ -105,6 +114,7 @@ impl IfType {
             IfType::Ap => 3,
             IfType::Monitor => 6,
             IfType::P2pGo => 9,
+            IfType::P2pDevice => 10,
             IfType::Other(n) => n,
         }
     }
@@ -117,6 +127,7 @@ impl IfType {
             IfType::Ap => "AP".into(),
             IfType::Monitor => "monitor".into(),
             IfType::P2pGo => "P2P-GO".into(),
+            IfType::P2pDevice => "P2P-device".into(),
             IfType::Other(n) => format!("type {n}"),
         }
     }
@@ -501,6 +512,64 @@ impl Nl80211 {
             .bytes(ATTR_BEACON_HEAD, &head)
             .bytes(ATTR_BEACON_TAIL, &tail);
         self.genl.request(CMD_START_AP, 0, &a).map(drop)
+    }
+
+    /// The wiphy's P2P device, by its wdev ID, if it has one. It has no
+    /// netdev, so no interface index or name in `/sys/class/net`.
+    pub fn p2p_device(&mut self, wiphy: u32) -> io::Result<Option<u64>> {
+        let mut a = Attrs::new();
+        a.u32(ATTR_WIPHY, wiphy);
+        let msgs = self.genl.request(CMD_GET_INTERFACE, NLM_F_DUMP, &a)?;
+        Ok(msgs.iter().find_map(|m| {
+            let iftype = attr(m, ATTR_IFTYPE).and_then(as_u32)?;
+            let on = attr(m, ATTR_WIPHY).and_then(as_u32)?;
+            (on == wiphy && IfType::from_nl(iftype) == IfType::P2pDevice)
+                .then(|| attr(m, ATTR_WDEV).and_then(as_u64))
+                .flatten()
+        }))
+    }
+
+    /// Adds a P2P device to a wiphy; returns its wdev ID. It's down until
+    /// [`Nl80211::start_p2p_device`].
+    pub fn new_p2p_device(&mut self, wiphy: u32, name: &str) -> io::Result<u64> {
+        let mut a = Attrs::new();
+        a.u32(ATTR_WIPHY, wiphy)
+            .str(ATTR_IFNAME, name)
+            .u32(ATTR_IFTYPE, IfType::P2pDevice.to_nl());
+        let msgs = self.genl.request(CMD_NEW_INTERFACE, 0, &a)?;
+        msgs.iter()
+            .find_map(|m| attr(m, ATTR_WDEV).and_then(as_u64))
+            .ok_or_else(|| io::Error::other(format!("{name} was added without a wdev")))
+    }
+
+    /// Deletes a wdev, such as a P2P device, by its ID.
+    pub fn del_wdev(&mut self, wdev: u64) -> io::Result<()> {
+        let mut a = Attrs::new();
+        a.u64(ATTR_WDEV, wdev);
+        self.genl.request(CMD_DEL_INTERFACE, 0, &a).map(drop)
+    }
+
+    pub fn start_p2p_device(&mut self, wdev: u64) -> io::Result<()> {
+        let mut a = Attrs::new();
+        a.u64(ATTR_WDEV, wdev);
+        self.genl.request(CMD_START_P2P_DEVICE, 0, &a).map(drop)
+    }
+
+    pub fn stop_p2p_device(&mut self, wdev: u64) -> io::Result<()> {
+        let mut a = Attrs::new();
+        a.u64(ATTR_WDEV, wdev);
+        self.genl.request(CMD_STOP_P2P_DEVICE, 0, &a).map(drop)
+    }
+
+    /// Has a wdev remain on `freq` for `ms` milliseconds. A request made
+    /// while another is running starts as that one ends. `ENETDOWN` for a
+    /// P2P device that isn't started.
+    pub fn remain_on_channel(&mut self, wdev: u64, freq: u32, ms: u32) -> io::Result<()> {
+        let mut a = Attrs::new();
+        a.u64(ATTR_WDEV, wdev)
+            .u32(ATTR_WIPHY_FREQ, freq)
+            .u32(ATTR_DURATION, ms);
+        self.genl.request(CMD_REMAIN_ON_CHANNEL, 0, &a).map(drop)
     }
 
     /// Drops a station's association.

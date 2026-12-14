@@ -103,7 +103,7 @@ channels = [6]
 issues = [
     "The radio stops if Wi-Fi roams or its gateway stops answering.",
 ]
-notes = "Intel AX211 (XPS 9320, 8086:51f0, kernel 7.2.8, firmware 89.d2579d43.0), with legacy omdrop-owl's version of this mode: Wi-Fi stayed on 36 with the GO on 6, and both directions worked with an iPhone. One 3.4 MB photo from the phone stalled (HTTP 408). The driver warns about injecting while unassociated."
+notes = "Intel AX211 (XPS 9320, 8086:51f0, kernel 7.2.8, firmware 89.d2579d43.0), with legacy omdrop-owl's version of this mode: Wi-Fi stayed on 36 with the GO on 6, and both directions worked with an iPhone. One 3.4 MB photo from the phone stalled (HTTP 408). The driver warns about injecting while unassociated. On another (8086:51f0, firmware 89.b20dcd1f.0, kernel 7.3.4, Wi-Fi on 48) the GO passed up only frames to its own address: the iPhone found us and sent TCP SYNs, but none of its broadcast action frames got through (rx_action 0), so it never became a peer. With the card's P2P device remaining on channel 6 beside the GO, they did, and a 2.4 MB photo arrived with Wi-Fi up; gateway RTT rose from about 20 ms to about 40 ms meanwhile."
 
 [devices."8086:095a"]
 status = "broken"

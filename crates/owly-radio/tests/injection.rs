@@ -65,6 +65,8 @@ struct FakeOps {
     autoconnect: bool,
     managed: Mutex<BTreeMap<String, bool>>,
     ifaces: Mutex<BTreeMap<String, Iface>>,
+    /// The wiphy's P2P device, by wdev ID, and whether it's started.
+    p2p: Mutex<Option<(u64, bool)>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -128,6 +130,7 @@ impl FakeOps {
             autoconnect: true,
             managed: Mutex::new(BTreeMap::new()),
             ifaces: Mutex::new(ifaces),
+            p2p: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -147,6 +150,20 @@ impl FakeOps {
 
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// The calls but for the P2P device's renewed listens.
+    fn calls_but_listens(&self) -> Vec<String> {
+        let mut calls = self.calls();
+        calls.retain(|c| !c.starts_with("roc "));
+        calls
+    }
+
+    fn listens(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| c.starts_with("roc "))
+            .count()
     }
 
     fn awdl(&self) -> bool {
@@ -327,6 +344,45 @@ impl Ops for FakeOps {
         self.call(format!("go {iface} {freq} {mac}"));
         self.ifaces.lock().unwrap().get_mut(iface).unwrap().freq = Some(freq);
         Ok(())
+    }
+    fn p2p_device(&self, _phy: &str) -> Option<u64> {
+        self.p2p.lock().unwrap().map(|(wdev, _)| wdev)
+    }
+    fn add_p2p_device(&self, phy: &str, name: &str) -> io::Result<u64> {
+        self.call(format!("add {phy} {name} P2P-device"));
+        *self.p2p.lock().unwrap() = Some((9, false));
+        Ok(9)
+    }
+    fn del_wdev(&self, wdev: u64) -> io::Result<()> {
+        self.call(format!("del-wdev {wdev}"));
+        self.p2p
+            .lock()
+            .unwrap()
+            .take()
+            .map(drop)
+            .ok_or_else(|| io::Error::other("ENODEV"))
+    }
+    fn start_p2p_device(&self, wdev: u64) -> io::Result<()> {
+        self.call(format!("p2p-start {wdev}"));
+        if let Some(p) = self.p2p.lock().unwrap().as_mut() {
+            p.1 = true;
+        }
+        Ok(())
+    }
+    fn stop_p2p_device(&self, wdev: u64) -> io::Result<()> {
+        self.call(format!("p2p-stop {wdev}"));
+        if let Some(p) = self.p2p.lock().unwrap().as_mut() {
+            p.1 = false;
+        }
+        Ok(())
+    }
+    fn remain_on_channel(&self, wdev: u64, freq: u32, ms: u32) -> io::Result<()> {
+        self.call(format!("roc {wdev} {freq} {ms}"));
+        match *self.p2p.lock().unwrap() {
+            Some((w, true)) if w == wdev => Ok(()),
+            Some((w, false)) if w == wdev => Err(io::Error::from_raw_os_error(100)), // ENETDOWN
+            _ => Err(io::Error::other("ENODEV")),
+        }
     }
     fn leave_ibss(&self, iface: &str) -> io::Result<()> {
         self.call(format!("leave {iface}"));
@@ -1334,6 +1390,132 @@ async fn concurrent_mode_runs_a_go_beside_the_station() {
     );
     assert_eq!(fx.journal(), None);
     assert_eq!(fx.ops.link_freq(STATION), Some(5180));
+}
+
+/// An AX211 with the P2P device iwd or wpa_supplicant keeps on it, started
+/// or not.
+fn ax211_p2p(started: bool) -> impl FnOnce(&mut FakeOps) {
+    move |o| {
+        ax211(o);
+        o.wiphy.lock().unwrap().iftypes.push(IfType::P2pDevice);
+        *o.p2p.lock().unwrap() = Some((3, started));
+    }
+}
+
+/// The GO passes up only what's addressed to it, so the phone's broadcast
+/// action frames reach AWDL only through a P2P device listening on the
+/// GO's channel. One that was stopped is started, and stopped again after.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_mode_listens_with_the_p2p_device() {
+    let fx = Fx::with(ax211_p2p(false));
+    let mut backend = fx.backend();
+    let link = backend.up().await.unwrap();
+    let mac = link.mac;
+    let calls = fx.ops.calls();
+    assert_eq!(
+        calls,
+        [
+            format!("add phy0 {GO} P2P-GO"),
+            format!("sysctl net/ipv6/conf/{GO}/disable_ipv6=1"),
+            format!("mac {GO} {mac}"),
+            format!("up {GO}"),
+            format!("go {GO} 2437 {mac}"),
+            format!("add phy0 {MONITOR} monitor"),
+            format!("mac {MONITOR} {mac}"),
+            format!("up {MONITOR}"),
+            "roc 3 2437 500".into(),
+            "p2p-start 3".into(),
+            "roc 3 2437 500".into(),
+        ]
+    );
+    assert_eq!(
+        fx.journal().unwrap(),
+        [
+            Step::Interface { name: GO.into() },
+            Step::Interface {
+                name: MONITOR.into()
+            },
+            Step::P2pDevice {
+                wdev: 3,
+                delete: false
+            },
+        ]
+    );
+    // It goes on listening for as long as the session lasts.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert!(fx.ops.listens() >= 4, "{:?}", fx.ops.calls());
+
+    let before = fx.ops.calls_but_listens().len();
+    backend.down().await.unwrap();
+    assert_eq!(
+        fx.ops.calls_but_listens()[before..],
+        [
+            "p2p-stop 3".to_string(),
+            format!("down {MONITOR}"),
+            format!("del {MONITOR}"),
+            format!("down {GO}"),
+            format!("del {GO}"),
+        ]
+    );
+    assert_eq!(*fx.ops.p2p.lock().unwrap(), Some((3, false)), "still there");
+    assert_eq!(fx.journal(), None);
+}
+
+/// One that's started is someone else's (iwd's, wpa_supplicant's): used,
+/// and left started.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_mode_leaves_a_started_p2p_device_started() {
+    let fx = Fx::with(ax211_p2p(true));
+    let mut backend = fx.backend();
+    backend.up().await.unwrap();
+    assert!(!fx.ops.calls().iter().any(|c| c.starts_with("p2p-")));
+    assert!(
+        !fx.journal()
+            .unwrap()
+            .iter()
+            .any(|s| matches!(s, Step::P2pDevice { .. }))
+    );
+    backend.down().await.unwrap();
+    assert!(!fx.ops.calls().iter().any(|c| c.starts_with("p2p-")));
+    assert_eq!(*fx.ops.p2p.lock().unwrap(), Some((3, true)));
+}
+
+/// A card that can have one but has none gets one of ours, for the
+/// session.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_mode_adds_a_p2p_device_where_there_is_none() {
+    let fx = Fx::with(|o| {
+        ax211(o);
+        o.wiphy.lock().unwrap().iftypes.push(IfType::P2pDevice);
+    });
+    let mut backend = fx.backend();
+    backend.up().await.unwrap();
+    let calls = fx.ops.calls_but_listens();
+    assert!(
+        calls.contains(&"add phy0 owlyp2p0 P2P-device".to_string()),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"p2p-start 9".to_string()), "{calls:?}");
+    assert!(fx.journal().unwrap().contains(&Step::P2pDevice {
+        wdev: 9,
+        delete: true
+    }));
+    backend.down().await.unwrap();
+    // Newest first: the P2P device, then the monitor and the GO.
+    let calls = fx.ops.calls_but_listens();
+    assert!(
+        calls.ends_with(&[
+            "p2p-stop 9".to_string(),
+            "del-wdev 9".to_string(),
+            format!("down {MONITOR}"),
+            format!("del {MONITOR}"),
+            format!("down {GO}"),
+            format!("del {GO}"),
+        ]),
+        "{calls:?}"
+    );
+    assert_eq!(*fx.ops.p2p.lock().unwrap(), None);
+    assert_eq!(fx.journal(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

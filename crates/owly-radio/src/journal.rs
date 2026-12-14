@@ -55,6 +55,9 @@ pub enum Step {
     },
     /// The regulatory domain before the session asked for another.
     Regdom { alpha2: String },
+    /// A P2P device the session started, by its wdev ID: stop it, and
+    /// delete it too if the session added it.
+    P2pDevice { wdev: u64, delete: bool },
 }
 
 /// The journal, locked for as long as this value lives.
@@ -224,6 +227,13 @@ fn undo(ops: &dyn Ops, step: &Step, state: &mut Undo) -> Result<(), String> {
         Step::Regdom { alpha2 } => {
             if let Err(e) = ops.set_regdom(alpha2) {
                 tracing::warn!("restoring the regulatory domain {alpha2}: {e}");
+            }
+        }
+        Step::P2pDevice { wdev, delete } => {
+            // Gone already when the driver reloaded.
+            let _ = ops.stop_p2p_device(*wdev);
+            if *delete && let Err(e) = ops.del_wdev(*wdev) {
+                tracing::warn!("deleting P2P device {wdev}: {e}");
             }
         }
         Step::Station {

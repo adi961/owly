@@ -190,6 +190,10 @@ impl Attrs {
         self.bytes(ty, &v.to_ne_bytes())
     }
 
+    pub fn u64(&mut self, ty: u16, v: u64) -> &mut Attrs {
+        self.bytes(ty, &v.to_ne_bytes())
+    }
+
     pub fn flag(&mut self, ty: u16) -> &mut Attrs {
         self.bytes(ty, &[])
     }
@@ -241,6 +245,10 @@ pub fn as_u16(v: &[u8]) -> Option<u16> {
 
 pub fn as_u32(v: &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(v.get(..4)?.try_into().ok()?))
+}
+
+pub fn as_u64(v: &[u8]) -> Option<u64> {
+    Some(u64::from_ne_bytes(v.get(..8)?.try_into().ok()?))
 }
 
 /// A string attribute, without its NUL.
